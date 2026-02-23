@@ -197,7 +197,17 @@
         #optimization-heatmap-wrapper {
             margin-top: 16px;
         }
-        #optimization-heatmap {
+        .heatmap-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(280px, 1fr));
+            gap: 16px;
+        }
+        .heatmap-panel h3 {
+            margin: 0 0 8px;
+        }
+        #optimization-heatmap,
+        #optimization-heatmap-baseline,
+        #optimization-heatmap-variant {
             width: 100%;
             height: 420px;
         }
@@ -411,6 +421,7 @@
             </label>
         </div>
         <button type="button" id="run-optimization">Рассчитать оптимальный рацион</button>
+        <button type="button" id="run-optimization-compare">Сравнить с Variant B</button>
     </div>
     <div id="optimization-results" class="hidden">
         <div class="result-row"><strong>RMSE:</strong> <span id="rmse-result">-</span></div>
@@ -418,7 +429,16 @@
         <div class="result-row"><strong>Прогон:</strong> <span id="run-result">-</span></div>
     </div>
     <div id="optimization-heatmap-wrapper" class="hidden">
-        <div id="optimization-heatmap"></div>
+        <div class="heatmap-grid">
+            <div class="heatmap-panel">
+                <h3>Baseline</h3>
+                <div id="optimization-heatmap-baseline"></div>
+            </div>
+            <div class="heatmap-panel">
+                <h3>Variant B</h3>
+                <div id="optimization-heatmap-variant"></div>
+            </div>
+        </div>
     </div>
     <div id="result-totals" class="hidden">
         <h3>Сравнение целевых и расчётных нутриентов</h3>
@@ -472,6 +492,7 @@
                 ['ККал', 'calories']
             ]);
             const API_ENDPOINT = 'api/optimize';
+            const API_COMPARE_ENDPOINT = 'api/optimize_compare';
             const DEFAULT_RANDOM_POOL_CONFIG = {
                 minProducts: 3,
                 stepMin: 5,
@@ -535,12 +556,14 @@
             const residualInput = document.getElementById('residual-share');
             const runCountInput = document.getElementById('run-count');
             const runOptimizationButton = document.getElementById('run-optimization');
+            const runOptimizationCompareButton = document.getElementById('run-optimization-compare');
             const optimizationResults = document.getElementById('optimization-results');
             const rmseResult = document.getElementById('rmse-result');
             const alphaResult = document.getElementById('alpha-result');
             const runResult = document.getElementById('run-result');
             const optimizationHeatmapWrapper = document.getElementById('optimization-heatmap-wrapper');
-            const optimizationHeatmap = document.getElementById('optimization-heatmap');
+            const optimizationHeatmapBaseline = document.getElementById('optimization-heatmap-baseline');
+            const optimizationHeatmapVariant = document.getElementById('optimization-heatmap-variant');
             const resultTotalsSection = document.getElementById('result-totals');
             const resultTotalsBody = document.getElementById('result-totals-body');
             const bestResultSection = document.getElementById('best-result');
@@ -706,32 +729,34 @@
                 resultTotalsSection.classList.remove('hidden');
             }
 
-            function clearOptimizationHeatmap() {
-                if (!optimizationHeatmapWrapper || !optimizationHeatmap) {
+            function clearHeatmapContainer(containerElement) {
+                if (!containerElement) {
                     return;
                 }
-                optimizationHeatmapWrapper.classList.add('hidden');
                 if (window.Plotly && typeof window.Plotly.purge === 'function') {
-                    window.Plotly.purge(optimizationHeatmap);
+                    window.Plotly.purge(containerElement);
                 } else {
-                    optimizationHeatmap.innerHTML = '';
+                    containerElement.innerHTML = '';
                 }
             }
 
-            function renderOptimizationHeatmap(historyEntries) {
-                if (!optimizationHeatmapWrapper || !optimizationHeatmap) {
+            function clearOptimizationHeatmap() {
+                if (!optimizationHeatmapWrapper) {
                     return;
                 }
-                if (!Array.isArray(historyEntries) || !historyEntries.length || !window.Plotly) {
-                    clearOptimizationHeatmap();
-                    return;
+                optimizationHeatmapWrapper.classList.add('hidden');
+                clearHeatmapContainer(optimizationHeatmapBaseline);
+                clearHeatmapContainer(optimizationHeatmapVariant);
+            }
+
+            function collectHeatmapAxes(historyEntries) {
+                const shares = [];
+                const runs = [];
+                const shareSet = new Set();
+                const runSet = new Set();
+                if (!Array.isArray(historyEntries)) {
+                    return { shares, runs };
                 }
-
-                const shareMap = new Map();
-                const runMap = new Map();
-                const shareValues = [];
-                const runValues = [];
-
                 historyEntries.forEach(entry => {
                     const share = Number(entry && entry.residual_share);
                     const run = Number(entry && entry.run);
@@ -739,27 +764,65 @@
                     if (!Number.isFinite(share) || !Number.isFinite(run) || !Number.isFinite(rmseValue)) {
                         return;
                     }
-                    const shareKey = share.toFixed(6);
-                    if (!shareMap.has(shareKey)) {
-                        shareMap.set(shareKey, shareValues.length);
-                        shareValues.push(share);
+                    const sk = share.toFixed(6);
+                    const rk = run.toString();
+                    if (!shareSet.has(sk)) {
+                        shareSet.add(sk);
+                        shares.push(share);
                     }
-                    const runKey = run.toString();
-                    if (!runMap.has(runKey)) {
-                        runMap.set(runKey, runValues.length);
-                        runValues.push(run);
+                    if (!runSet.has(rk)) {
+                        runSet.add(rk);
+                        runs.push(run);
                     }
                 });
+                shares.sort((a, b) => a - b);
+                runs.sort((a, b) => a - b);
+                return { shares, runs };
+            }
 
-                if (!shareValues.length || !runValues.length) {
-                    clearOptimizationHeatmap();
-                    return;
+            function computeHeatmapScaleRange(...historyGroups) {
+                let minValue = Number.POSITIVE_INFINITY;
+                let maxValue = Number.NEGATIVE_INFINITY;
+                let smallestPositive = Number.POSITIVE_INFINITY;
+                historyGroups.forEach(group => {
+                    if (!Array.isArray(group)) {
+                        return;
+                    }
+                    group.forEach(entry => {
+                        const rmseValue = Number(entry && entry.rmse);
+                        if (!Number.isFinite(rmseValue)) {
+                            return;
+                        }
+                        if (rmseValue < minValue) minValue = rmseValue;
+                        if (rmseValue > maxValue) maxValue = rmseValue;
+                        if (rmseValue > 0 && rmseValue < smallestPositive) smallestPositive = rmseValue;
+                    });
+                });
+                if (!Number.isFinite(minValue) || !Number.isFinite(maxValue)) {
+                    return null;
+                }
+                return { minValue, maxValue, smallestPositive };
+            }
+
+            function renderOptimizationHeatmap(historyEntries, containerElement, titleText, forcedAxes, sharedScaleRange) {
+                if (!optimizationHeatmapWrapper || !containerElement) {
+                    return false;
+                }
+                if (!Array.isArray(historyEntries) || !historyEntries.length || !window.Plotly) {
+                    clearHeatmapContainer(containerElement);
+                    return false;
                 }
 
-                shareValues.sort((a, b) => a - b);
-                runValues.sort((a, b) => a - b);
-                shareMap.clear();
-                runMap.clear();
+                const axes = forcedAxes || collectHeatmapAxes(historyEntries);
+                const shareValues = Array.isArray(axes.shares) ? [...axes.shares] : [];
+                const runValues = Array.isArray(axes.runs) ? [...axes.runs] : [];
+                if (!shareValues.length || !runValues.length) {
+                    clearHeatmapContainer(containerElement);
+                    return false;
+                }
+
+                const shareMap = new Map();
+                const runMap = new Map();
                 shareValues.forEach((value, index) => shareMap.set(value.toFixed(6), index));
                 runValues.forEach((value, index) => runMap.set(value.toString(), index));
 
@@ -783,231 +846,84 @@
                     }
                     zMatrix[rowIndex][colIndex] = rmseValue;
                     hasFinite = true;
-                    if (rmseValue < minValue) {
-                        minValue = rmseValue;
-                    }
-                    if (rmseValue > maxValue) {
-                        maxValue = rmseValue;
-                    }
-                    if (rmseValue > 0 && rmseValue < smallestPositive) {
-                        smallestPositive = rmseValue;
-                    }
+                    if (rmseValue < minValue) minValue = rmseValue;
+                    if (rmseValue > maxValue) maxValue = rmseValue;
+                    if (rmseValue > 0 && rmseValue < smallestPositive) smallestPositive = rmseValue;
                 });
 
                 if (!hasFinite || !Number.isFinite(minValue) || !Number.isFinite(maxValue)) {
-                    clearOptimizationHeatmap();
-                    return;
+                    clearHeatmapContainer(containerElement);
+                    return false;
                 }
 
+                const rangeSource = sharedScaleRange || { minValue, maxValue, smallestPositive };
+                const hasStrictlyPositive = Number.isFinite(rangeSource.smallestPositive) && rangeSource.smallestPositive > 0;
+                const zeroReplacement = hasStrictlyPositive ? rangeSource.smallestPositive * 0.1 : 1e-6;
                 const sharePercents = shareValues.map(value => value * 100);
-                const hasStrictlyPositive = Number.isFinite(smallestPositive) && smallestPositive > 0;
-                const zeroReplacement = hasStrictlyPositive
-                    ? smallestPositive * 0.1
-                    : 1e-6;
-                let adjustedMinValue = Number.POSITIVE_INFINITY;
-                let adjustedMaxValue = Number.NEGATIVE_INFINITY;
+
                 const adjustedZMatrix = zMatrix.map(row => row.map(value => {
-                    if (!Number.isFinite(value)) {
-                        return Number.NaN;
-                    }
-                    const positiveValue = value > 0 ? value : zeroReplacement;
-                    if (positiveValue < adjustedMinValue) {
-                        adjustedMinValue = positiveValue;
-                    }
-                    if (positiveValue > adjustedMaxValue) {
-                        adjustedMaxValue = positiveValue;
-                    }
-                    return positiveValue;
+                    if (!Number.isFinite(value)) return Number.NaN;
+                    return value > 0 ? value : zeroReplacement;
                 }));
+                const hoverTextMatrix = zMatrix.map(row => row.map(value => Number.isFinite(value) ? value.toFixed(4) : 'нет данных'));
+                const surfaceColorMatrix = adjustedZMatrix.map(row => row.map(value => Number.isFinite(value) ? value : Number.NaN));
 
-                if (!Number.isFinite(adjustedMinValue) || !Number.isFinite(adjustedMaxValue)) {
-                    clearOptimizationHeatmap();
-                    return;
-                }
-
-                const hoverTextMatrix = zMatrix.map(row => row.map(value => {
-                    if (Number.isFinite(value)) {
-                        return value.toFixed(4);
-                    }
-                    return 'нет данных';
-                }));
-
-                const colorReplacement = hasStrictlyPositive ? smallestPositive : zeroReplacement;
-                let colorMinValue = Number.POSITIVE_INFINITY;
-                let colorMaxValue = Number.NEGATIVE_INFINITY;
-                const surfaceColorMatrix = zMatrix.map(row => row.map(value => {
-                    if (!Number.isFinite(value)) {
-                        return Number.NaN;
-                    }
-                    const positiveValue = value > 0 ? value : colorReplacement;
-                    if (positiveValue < colorMinValue) {
-                        colorMinValue = positiveValue;
-                    }
-                    if (positiveValue > colorMaxValue) {
-                        colorMaxValue = positiveValue;
-                    }
-                    return positiveValue;
-                }));
-
-                if (!Number.isFinite(colorMinValue) || !Number.isFinite(colorMaxValue)) {
-                    clearOptimizationHeatmap();
-                    return;
-                }
-
-                const thermalColorscale = [
-                    [0.0, '#ff0000'],
-                    [0.2, '#ff6600'],
-                    [0.4, '#ffcc00'],
-                    [0.6, '#ccff33'],
-                    [0.8, '#66ccff'],
-                    [1.0, '#0000ff']
-                ];
-
+                const colorMinValue = hasStrictlyPositive ? rangeSource.smallestPositive : zeroReplacement;
+                const colorMaxValue = rangeSource.maxValue > 0 ? rangeSource.maxValue : colorMinValue;
                 const colorRangeWidth = colorMaxValue - colorMinValue;
                 const colorbarConfig = { title: 'RMSE' };
                 let normalizedSurfaceColorMatrix;
-                let colorScaleMin = 0;
-                let colorScaleMax = 1;
 
                 if (colorRangeWidth > 0 && Number.isFinite(colorRangeWidth)) {
-                    normalizedSurfaceColorMatrix = surfaceColorMatrix.map(row => row.map(value => {
-                        if (!Number.isFinite(value)) {
-                            return Number.NaN;
-                        }
-                        return (value - colorMinValue) / colorRangeWidth;
-                    }));
-                    const tickCount = 5;
-                    const tickvals = [];
-                    const ticktext = [];
-                    for (let index = 0; index < tickCount; index += 1) {
-                        const fraction = tickCount === 1 ? 0 : index / (tickCount - 1);
-                        tickvals.push(fraction);
-                        const tickValue = colorMinValue + fraction * colorRangeWidth;
-                        ticktext.push(formatNumber(tickValue, 4));
-                    }
+                    normalizedSurfaceColorMatrix = surfaceColorMatrix.map(row => row.map(value => Number.isFinite(value) ? (value - colorMinValue) / colorRangeWidth : Number.NaN));
+                    const tickvals = [0, 0.25, 0.5, 0.75, 1.0];
                     colorbarConfig.tickvals = tickvals;
-                    colorbarConfig.ticktext = ticktext;
+                    colorbarConfig.ticktext = tickvals.map(v => formatNumber(colorMinValue + v * colorRangeWidth, 4));
                 } else {
-                    normalizedSurfaceColorMatrix = surfaceColorMatrix.map(row => row.map(value => {
-                        if (!Number.isFinite(value)) {
-                            return Number.NaN;
-                        }
-                        return 0.5;
-                    }));
+                    normalizedSurfaceColorMatrix = surfaceColorMatrix.map(row => row.map(value => Number.isFinite(value) ? 0.5 : Number.NaN));
                     colorbarConfig.tickvals = [0.5];
                     colorbarConfig.ticktext = [formatNumber(colorMinValue, 4)];
                 }
 
-                const surfaceTrace = {
+                const traces = [{
                     type: 'surface',
                     x: sharePercents,
                     y: runValues,
                     z: adjustedZMatrix,
                     surfacecolor: normalizedSurfaceColorMatrix,
                     customdata: hoverTextMatrix,
-                    colorscale: thermalColorscale,
+                    colorscale: [[0.0, '#ff0000'], [0.2, '#ff6600'], [0.4, '#ffcc00'], [0.6, '#ccff33'], [0.8, '#66ccff'], [1.0, '#0000ff']],
                     cauto: false,
-                    cmin: colorScaleMin,
-                    cmax: colorScaleMax,
+                    cmin: 0,
+                    cmax: 1,
                     showscale: true,
                     colorbar: colorbarConfig,
                     hovertemplate: 'Доля остатка: %{x:.2f}%<br>Прогон: %{y}<br>RMSE: %{customdata}<extra></extra>',
                     name: 'RMSE'
-                };
+                }];
 
-                let minimalEntry = null;
-                historyEntries.forEach(entry => {
-                    const share = Number(entry && entry.residual_share);
-                    const run = Number(entry && entry.run);
-                    const rmseValue = Number(entry && entry.rmse);
-                    if (!Number.isFinite(share) || !Number.isFinite(run) || !Number.isFinite(rmseValue)) {
-                        return;
-                    }
-                    if (
-                        !minimalEntry
-                        || rmseValue < minimalEntry.rmse - 1e-9
-                        || (
-                            Math.abs(rmseValue - minimalEntry.rmse) <= 1e-9
-                            && (share < minimalEntry.share || (share === minimalEntry.share && run < minimalEntry.run))
-                        )
-                    ) {
-                        minimalEntry = { share, run, rmse: rmseValue };
-                    }
-                });
-
-                const traces = [surfaceTrace];
-                if (minimalEntry) {
-                    const minimalEntryZ = minimalEntry.rmse > 0 ? minimalEntry.rmse : zeroReplacement;
-                    traces.push({
-                        type: 'scatter3d',
-                        mode: 'markers+text',
-                        x: [minimalEntry.share * 100],
-                        y: [minimalEntry.run],
-                        z: [minimalEntryZ],
-                        marker: {
-                            size: 6,
-                            color: '#ff4500',
-                            line: { width: 1, color: '#ffffff' }
-                        },
-                        text: [`${minimalEntry.rmse.toFixed(2)}`],
-                        textposition: 'top center',
-                        name: 'Минимальный RMSE',
-                        customdata: [minimalEntry.rmse],
-                        hovertemplate: 'Минимальный RMSE<br>Доля остатка: %{x:.2f}%<br>Прогон: %{y}<br>RMSE: %{customdata:.4f}<extra></extra>'
-                    });
-                }
-
-                const rmseAxisMin = minValue > 0 ? minValue : (hasStrictlyPositive ? smallestPositive : zeroReplacement);
-                let rmseAxisMax = maxValue > 0 ? maxValue : rmseAxisMin;
-                if (!Number.isFinite(rmseAxisMax) || rmseAxisMax <= 0) {
-                    rmseAxisMax = rmseAxisMin > 0 ? rmseAxisMin : 1;
-                }
-                if (rmseAxisMax <= rmseAxisMin) {
-                    rmseAxisMax = rmseAxisMin * 1.0001;
-                }
-
-                let zAxisRange = null;
-                if (rmseAxisMin > 0 && rmseAxisMax > 0 && Number.isFinite(rmseAxisMin) && Number.isFinite(rmseAxisMax)) {
-                    const lower = Math.log10(rmseAxisMin);
-                    const upper = Math.log10(rmseAxisMax);
-                    if (Number.isFinite(lower) && Number.isFinite(upper)) {
-                        zAxisRange = [lower, upper];
-                    }
-                }
-
-                const zAxisConfig = { title: 'RMSE', type: 'log' };
-                if (zAxisRange) {
-                    zAxisConfig.autorange = false;
-                    zAxisConfig.range = zAxisRange;
-                } else {
-                    zAxisConfig.autorange = true;
-                }
+                let rmseAxisMin = rangeSource.minValue > 0 ? rangeSource.minValue : (hasStrictlyPositive ? rangeSource.smallestPositive : zeroReplacement);
+                let rmseAxisMax = rangeSource.maxValue > 0 ? rangeSource.maxValue : rmseAxisMin;
+                if (!Number.isFinite(rmseAxisMax) || rmseAxisMax <= rmseAxisMin) rmseAxisMax = rmseAxisMin * 1.0001;
 
                 const layout = {
-                    title: 'Тепловая карта RMSE',
+                    title: titleText || 'Тепловая карта RMSE',
                     autosize: true,
                     margin: { l: 0, r: 0, b: 0, t: 40 },
                     scene: {
                         xaxis: { title: 'Доля остатка (%)' },
                         yaxis: { title: 'Прогон' },
-                        zaxis: zAxisConfig,
+                        zaxis: { title: 'RMSE', type: 'log', autorange: false, range: [Math.log10(rmseAxisMin), Math.log10(rmseAxisMax)] },
                         aspectmode: 'cube',
-                        camera: {
-                            eye: { x: 1.35, y: 1.35, z: 0.9 }
-                        }
+                        camera: { eye: { x: 1.35, y: 1.35, z: 0.9 } }
                     }
                 };
 
-                const config = {
-                    responsive: true,
-                    displaylogo: false,
-                    modeBarButtonsToRemove: ['autoScale2d', 'resetScale2d']
-                };
-
+                const config = { responsive: true, displaylogo: false, modeBarButtonsToRemove: ['autoScale2d', 'resetScale2d'] };
                 const plotly = window.Plotly;
                 const method = typeof plotly.react === 'function' ? 'react' : 'newPlot';
-                plotly[method](optimizationHeatmap, traces, layout, config);
-                optimizationHeatmapWrapper.classList.remove('hidden');
+                plotly[method](containerElement, traces, layout, config);
+                return true;
             }
 
             function extractTargetsFromSummary(summaryElement) {
@@ -1214,8 +1130,8 @@
                 resetOptimizationResults();
             }
 
-            async function requestOptimization(payload) {
-                const response = await fetch(API_ENDPOINT, {
+            async function requestOptimization(payload, endpoint = API_ENDPOINT) {
+                const response = await fetch(endpoint, {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json'
@@ -1260,7 +1176,11 @@
                 const totalsForResult = result && typeof result.totals === 'object' ? result.totals : null;
                 renderResultTotals(targetsForTotals, totalsForResult);
                 const historyEntries = Array.isArray(result.history) ? result.history : [];
-                renderOptimizationHeatmap(historyEntries);
+                const rendered = renderOptimizationHeatmap(historyEntries, optimizationHeatmapBaseline, "Тепловая карта RMSE (Baseline)");
+                clearHeatmapContainer(optimizationHeatmapVariant);
+                if (rendered && optimizationHeatmapWrapper) {
+                    optimizationHeatmapWrapper.classList.remove('hidden');
+                }
                 if (bestResultBody && bestResultSection) {
                     const weights = Array.isArray(result.weights)
                         ? result.weights.filter(item => Number.isFinite(item.weight) && item.weight >= 0)
@@ -1272,6 +1192,33 @@
                         bestResultBody.innerHTML = '<tr><td colspan="2">Данные отсутствуют</td></tr>';
                     }
                     bestResultSection.classList.remove('hidden');
+                }
+            }
+
+
+            function displayComparisonResult(compareResult, requestedAlphaFraction) {
+                if (!compareResult || typeof compareResult !== 'object') {
+                    resetOptimizationResults();
+                    return;
+                }
+                const baseline = compareResult.baseline || null;
+                const variant = compareResult.variant_b || null;
+                if (!baseline || !variant) {
+                    resetOptimizationResults();
+                    return;
+                }
+                displayOptimizationResult(baseline, requestedAlphaFraction);
+                if (rmseResult) {
+                    rmseResult.textContent = `${formatNumber(baseline.rmse ?? 0, 4)} → ${formatNumber(variant.rmse ?? 0, 4)}`;
+                }
+                const baselineHistory = Array.isArray(baseline.history) ? baseline.history : [];
+                const variantHistory = Array.isArray(variant.history) ? variant.history : [];
+                const axes = collectHeatmapAxes(baselineHistory);
+                const scaleRange = computeHeatmapScaleRange(baselineHistory, variantHistory);
+                const leftOk = renderOptimizationHeatmap(baselineHistory, optimizationHeatmapBaseline, 'Тепловая карта RMSE (Baseline)', axes, scaleRange);
+                const rightOk = renderOptimizationHeatmap(variantHistory, optimizationHeatmapVariant, 'Тепловая карта RMSE (Variant B)', axes, scaleRange);
+                if ((leftOk || rightOk) && optimizationHeatmapWrapper) {
+                    optimizationHeatmapWrapper.classList.remove('hidden');
                 }
             }
 
@@ -1650,6 +1597,69 @@
                         } finally {
                             runOptimizationButton.disabled = false;
                             runOptimizationButton.textContent = originalLabel;
+                        }
+                    });
+                }
+
+                if (runOptimizationCompareButton) {
+                    runOptimizationCompareButton.addEventListener('click', async () => {
+                        const baseAlphaPercent = parseFloat(residualInput && residualInput.value);
+                        if (!Number.isFinite(baseAlphaPercent) || baseAlphaPercent < 0 || baseAlphaPercent > 100) {
+                            alert('Введите корректное значение для "Доля остатка" в процентах.');
+                            return;
+                        }
+                        const runCount = Math.floor(parseFloat(runCountInput && runCountInput.value));
+                        if (!Number.isFinite(runCount) || runCount <= 0) {
+                            alert('Количество прогонов должно быть положительным целым числом.');
+                            return;
+                        }
+                        if (!hasValidTargets(state.currentTargets)) {
+                            alert('Сначала заполните и подтвердите данные в калькуляторе ОСО.');
+                            return;
+                        }
+                        const selectedProducts = gatherOptimizationProducts();
+                        if (!selectedProducts.length) {
+                            alert('Выберите продукты для оптимизации.');
+                            return;
+                        }
+                        const allowZeroWeights = allowZeroWeightsToggle ? !!allowZeroWeightsToggle.checked : true;
+                        const alphaFraction = clampFraction(baseAlphaPercent / 100);
+                        const payload = {
+                            residual_share: alphaFraction,
+                            run_count: runCount,
+                            allow_zero_weights: allowZeroWeights,
+                            targets: state.currentTargets,
+                            products: selectedProducts.map(item => ({
+                                name: item.name,
+                                step: item.step,
+                                max_weight: item.max_weight,
+                                fix_weight: item.fix_weight,
+                                fixed_weight: item.fixed_weight,
+                                nutrients: {
+                                    proteins: item.nutrients.proteins || 0,
+                                    saturated: item.nutrients.saturated || 0,
+                                    unsaturated: item.nutrients.unsaturated || 0,
+                                    simple: item.nutrients.simple || 0,
+                                    complex: item.nutrients.complex || 0,
+                                    soluble: item.nutrients.soluble || 0,
+                                    insoluble: item.nutrients.insoluble || 0,
+                                    kcal: item.nutrients.kcal || 0
+                                }
+                            }))
+                        };
+
+                        const originalLabel = runOptimizationCompareButton.textContent;
+                        runOptimizationCompareButton.disabled = true;
+                        runOptimizationCompareButton.textContent = 'Сравнение...';
+                        try {
+                            const result = await requestOptimization(payload, API_COMPARE_ENDPOINT);
+                            displayComparisonResult(result, alphaFraction);
+                        } catch (error) {
+                            console.error(error);
+                            alert(error.message || 'Не удалось выполнить оптимизацию в режиме сравнения.');
+                        } finally {
+                            runOptimizationCompareButton.disabled = false;
+                            runOptimizationCompareButton.textContent = originalLabel;
                         }
                     });
                 }

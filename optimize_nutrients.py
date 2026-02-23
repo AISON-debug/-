@@ -8,6 +8,7 @@ from GENESIS_optimize_nutrients import (
     main,
     optimise_diet,
     optimize_from_payload,
+    optimize_from_payload_compare,
 )
 
 __all__ = [
@@ -19,6 +20,7 @@ __all__ = [
     'load_product_database',
     'optimise_diet',
     'optimize_from_payload',
+    'optimize_from_payload_compare',
     'main',
 ]
 
